@@ -104,6 +104,17 @@ function nextDay(at, tz, hm) {
   } catch (e) { /* без поправки */ }
   return n;
 }
+// Громкий сигнал: серия из 4 уведомлений подряд (звук самого уведомления на телефоне изменить нельзя)
+const GAP = () => Number(process.env.BURST_GAP_MS) || 2000;
+async function burst(sub, base) {
+  let first = null;
+  for (let i = 0; i < 4; i++) {
+    const r = await push(sub, { ...base, tag: `${base.rid}-${base.at}-${i}` });
+    if (i === 0) first = r;
+    if (i < 3) await new Promise(res => setTimeout(res, GAP()));
+  }
+  return first;
+}
 // вызывается раз в минуту внешним планировщиком
 async function cron() {
   const now = Date.now();
@@ -116,7 +127,7 @@ async function cron() {
     const x = JSON.parse(raw);
     let retry = false, dead = false;
     try {
-      const r = await push(x.sub, { title: x.title, body: x.body });
+      const r = x.loud ? await burst(x.sub, { title: x.title, body: x.body, loud: 1, rid: x.id, at: x.at }) : await push(x.sub, { title: x.title, body: x.body });
       if (r.ok) sent++;
       else {
         console.log('push failed', r.status, (await r.text()).slice(0, 200));
@@ -133,6 +144,19 @@ async function cron() {
     await redis('HDEL', 'rqd', id);
   }
   return { ok: true, sent };
+}
+
+/* ---------- оповещение о регистрации новых пользователей ---------- */
+const OWNER = () => String(process.env.OWNER_USER || 'artemowitch').toLowerCase();
+function regText(name) {
+  const t = new Intl.DateTimeFormat('ru-RU', { timeZone: process.env.OWNER_TZ || 'Asia/Almaty', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date());
+  return `${name} зарегистрировался ${t.replace(', ', ' в ')}`;
+}
+async function announce(name) {
+  const who = new Set((await all('SELECT usr FROM watchers')).map(w => w.usr));
+  who.add(OWNER());
+  who.delete(name);
+  for (const u of who) await notify(u, { title: 'Новый пользователь', body: regText(name) });
 }
 
 /* ---------- аккаунты ---------- */
@@ -160,9 +184,7 @@ async function account(d, reply) {
     const n = await run('INSERT INTO users(name,salt,hash,created) VALUES($1,$2,$3,$4) ON CONFLICT (name) DO NOTHING', [name, salt, hash, Date.now()]);
     if (!n) return reply({ error: 'Это имя уже занято' }, 409);
     const s = await newSession(name, d.label);
-    try { // оповещение тем, кто включил секретную функцию
-      for (const w of await all('SELECT usr FROM watchers WHERE usr<>$1', [name])) await notify(w.usr, { title: 'Новый пользователь', body: name + ' зарегистрировался' });
-    } catch (e) { console.log('watch notify error', String(e)); }
+    try { await announce(name); } catch (e) { console.log('announce error', String(e)); }
     return reply({ ok: true, token: s.token, user: name });
   }
   const u = name && await one('SELECT * FROM users WHERE name=$1', [name]);
@@ -278,7 +300,7 @@ async function legacy(d, reply) {
   if (d.op === 'add') {
     if (!(await owned(String(d.id)))) return reply({ error: 'forbidden' }, 403);
     const x = {
-      usr: s ? s.usr : '',
+      usr: s ? s.usr : '', loud: d.loud ? 1 : 0,
       id: String(d.id), sub: d.sub, title: String(d.title || 'Напоминание').slice(0, 100), body: String(d.body || '').slice(0, 300),
       at: Number(d.at), rep: d.rep === 'day' ? 'day' : '', until: Number(d.until) || 0, tz: String(d.tz || 'UTC'), hm: String(d.hm || ''),
     };
@@ -292,7 +314,7 @@ async function legacy(d, reply) {
     return reply({ ok: true });
   }
   if (d.op === 'test') {
-    const r = await push(d.sub, { title: 'Проверка', body: 'Уведомления работают' });
+    const r = d.loud ? await burst(d.sub, { title: 'Проверка', body: 'Громкий сигнал: серия уведомлений', loud: 1, rid: 'test', at: Date.now() }) : await push(d.sub, { title: 'Проверка', body: 'Уведомления работают' });
     return reply({ ok: r.ok, status: r.status, detail: r.ok ? '' : (await r.text()).slice(0, 200) });
   }
   return reply({ error: 'unknown op' }, 400);
